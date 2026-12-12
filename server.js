@@ -47,7 +47,7 @@ function readBody(req) {
     let body = "";
     req.on("data", (chunk) => {
       body += chunk;
-      if (body.length > 1_000_000) {
+      if (body.length > 32_768) {
         req.destroy();
         reject(new Error("Request body is too large."));
       }
@@ -65,6 +65,11 @@ function readBody(req) {
 
 function cleanText(value, maxLength) {
   return String(value || "").trim().replace(/\s+/g, " ").slice(0, maxLength);
+}
+
+function protectedRound(poll) {
+  return poll.phase === "nominations" || poll.requiresApproval === true ||
+    (poll.participants.length > 0 && poll.participants.every(p => p.editKey));
 }
 
 function publicPoll(poll, adminKey) {
@@ -96,6 +101,8 @@ function publicPoll(poll, adminKey) {
     closesAt: poll.closesAt,
     closed,
     closedAt: poll.closedAt || null,
+    requiresApproval: protectedRound(poll),
+    rosterRevision: poll.rosterRevision || 0,
     isAdmin: Boolean(adminKey && adminKey === poll.adminKey),
     participants: poll.participants.map(({ id, name }) => ({ id, name })),
     books: poll.books,
@@ -140,8 +147,8 @@ async function createPoll(req, res) {
     return;
   }
 
-  const id = randomBytes(5).toString("base64url");
-  const adminKey = randomBytes(16).toString("base64url");
+  const id = randomBytes(18).toString("base64url");
+  const adminKey = randomBytes(24).toString("base64url");
   const participants = cleanedEntries.map((entry) => ({ id: randomUUID(), name: entry.name }));
   const books = cleanedEntries
     .map((entry, index) => ({ entry, participant: participants[index] }))
@@ -159,7 +166,8 @@ async function createPoll(req, res) {
     adminKey,
     title,
     createdAt: now.toISOString(),
-    nominationEnd: nominations && [5,24,48,72,168].includes(+body.nomHours) ? new Date(Date.now()+body.nomHours*3600000).toISOString() : null,
+    requiresApproval: nominations,
+    nominationEnd: null,
     runoffHours: [5,24,48,72,168].includes(+body.runoffHours) ? +body.runoffHours : 5,
     automaticRunoff: body.automaticRunoff === true,
     phase: nominations ? "nominations" : "voting",
@@ -233,6 +241,9 @@ async function vote(id, req, res) {
     return;
   }
 
+  if (protectedRound(poll) && (!participant.editKey || body.editKey !== participant.editKey)) {
+    return json(res,403,{error:"Vote from the browser you used to join the approved roster."});
+  }
   if (!poll.allowSelfVote && book.recommenderId === participant.id) {
     json(res, 403, { error: "You cannot vote for the book you recommended." });
     return;
@@ -305,12 +316,14 @@ async function nominate(id, req, res) {
     return json(res, 409, { error: "That name is already on the list. To edit, use the browser you submitted from. If you share a name, add your last name." });
   }
   if (!person) {
+    if (poll.participants.length >= 100) return json(res,429,{error:"Roster full. Contact the organizer."});
     person = { id: randomUUID(), name, editKey: randomBytes(24).toString("base64url") };
     poll.participants.push(person);
   } else person.name = name;
   if (title && poll.books.some(b => b.recommenderId !== person.id && b.title.toLowerCase() === title.toLowerCase())) {
     return json(res,409,{error:"That book is already nominated."});
   }
+  poll.rosterRevision = (poll.rosterRevision || 0) + 1;
   const existing = poll.books.find(b => b.recommenderId === person.id);
   poll.books = poll.books.filter(b => b.recommenderId !== person.id);
   if (title) poll.books.push({ id: existing?.id || randomUUID(), title, author, recommenderId: person.id });
@@ -328,6 +341,17 @@ async function startVoting(id, req, res) {
   if (!poll) return json(res, 404, { error: "Ballot not found." });
   if (req.body.adminKey !== poll.adminKey) return json(res, 403, { error: "Organizer link required." });
   if (poll.phase !== "nominations" || poll.closedAt) return json(res, 409, { error: "Voting has already started." });
+  const {approvedIds,rosterRevision} = req.body;
+  if (!Array.isArray(approvedIds) || rosterRevision !== (poll.rosterRevision || 0)) {
+    return json(res,409,{error:"Refresh and approve the current roster before starting."});
+  }
+  const allowed = new Set(approvedIds);
+  const approved = poll.participants.filter(p => allowed.has(p.id) && p.editKey);
+  if (approved.length !== approvedIds.length) return json(res,400,{error:"Review the selected names."});
+  poll.requiresApproval = true;
+  poll.nominationEnd = null;
+  poll.participants = approved;
+  poll.books = poll.books.filter(b => allowed.has(b.recommenderId));
   if (poll.participants.length < 2 || poll.books.length < 2) {
     return json(res, 400, { error: "At least two members and two book recommendations are needed before voting starts." });
   }
@@ -361,16 +385,8 @@ function runoff(poll,result,at) {
 
 // Materialize timed transitions on access under the same write queue as votes.
 function advance(poll) {
-  if (poll.phase === "nominations" && poll.nominationEnd && Date.parse(poll.nominationEnd) <= Date.now()) {
-    const start = Date.parse(poll.nominationEnd);
-    poll.nominationEnd = null;
-    if (poll.books.length >= 2) {
-      poll.phase = "voting";
-      poll.votingStartedAt = new Date(start).toISOString();
-      poll.closesAt = new Date(start + poll.durationHours * 3600000).toISOString();
-    }
-    return true;
-  }
+  // Shared ballots can only leave nominations via explicit organizer approval.
+  if (poll.phase === "nominations") return false;
   if (poll.automaticRunoff && (poll.roundNumber || 1) === 1 && poll.phase === "voting") {
     const result = publicPoll(poll);
     if (result.closed && result.results.winners.length > 1) {
@@ -428,6 +444,9 @@ async function serveStatic(req, res) {
   const requested = url.pathname === "/" || url.pathname.startsWith("/poll/")
     ? "/index.html"
     : decodeURIComponent(url.pathname);
+  if (!["/index.html","/app.js","/styles.css","/atlas.png"].includes(requested)) {
+    return json(res,404,{error:"Not found."});
+  }
   const safePath = normalize(requested).replace(/^(\.\.[/\\])+/, "");
   const filePath = join(PUBLIC_DIR, safePath);
 
@@ -453,12 +472,38 @@ function mutate(operation) {
   mutations = next.catch(() => {});
   return next;
 }
+// Bound bursts of writes without trusting client-supplied IP headers.
+const limits = new Map();
+function overLimit(bucket, max) {
+  const now = Date.now();
+  if (limits.size > 2000) {
+    for (const [key, v] of limits) if (now >= v.until) limits.delete(key);
+    if (limits.size > 2000 && !limits.has(bucket)) return true;
+  }
+  let v = limits.get(bucket);
+  if (!v || now >= v.until) {
+    v = {count:0,until:now+60000};
+    limits.set(bucket,v);
+  }
+  return ++v.count > max;
+}
 const server = createServer(async (req, res) => {
+  res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  res.setHeader("X-Content-Type-Options","nosniff");
+  res.setHeader("X-Frame-Options","DENY");
+  res.setHeader("X-Robots-Tag","noindex, nofollow");
+  if (req.method === "POST" && req.headers["sec-fetch-site"] === "cross-site") {
+    return json(res,403,{error:"Open the club ballot directly."});
+  }
   try {
     const url = new URL(req.url, `http://${req.headers.host}`);
     const pollMatch = url.pathname.match(/^\/api\/polls\/([^/]+)$/);
     const actionMatch = url.pathname.match(/^\/api\/polls\/([^/]+)\/(vote|close|nominate|start|runoff|draw)$/);
     if (req.method === "POST") {
+      if ((url.pathname === "/api/polls" && overLimit("create",15)) ||
+          (actionMatch && overLimit("write:"+actionMatch[1],120))) {
+        return json(res,429,{error:"Too many requests. Try again in a minute."});
+      }
       try { req.body = await readBody(req); }
       catch { return json(res, 400, { error: "Invalid request body." }); }
       if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
