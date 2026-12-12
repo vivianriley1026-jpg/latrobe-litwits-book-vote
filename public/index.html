@@ -10,16 +10,17 @@
     <main class="shell">
       <header class="topbar">
         <a class="brand" href="/" aria-label="Book Vote home">
-          <span class="brand-mark">BV</span>
-          <span>Book Vote</span>
+
+          <span>Latrobe Litwits</span>
         </a>
         <div class="status-pill" id="statusPill">Ready</div>
       </header>
+      <img class="atlas" src="/atlas.png" alt="The Roman Forum, world trade routes and Independence Hall">
 
       <section class="workspace" id="createView">
         <div class="panel intro-panel">
           <p class="eyebrow">Book club ballot</p>
-          <h1>Pick the next read without the group-chat fog.</h1>
+          <h1>Choose our next read.</h1>
           <form id="createForm" class="stack">
             <label>
               Ballot name
@@ -33,7 +34,13 @@
                 <option value="manual">Enter everyone’s books and start voting now</option>
               </select>
             </label>
-            <p class="help" id="collectionHelp">Send one link to the club. Members add their own recommendations, then you open voting when everyone is ready.</p>
+            <p class="help" id="collectionHelp">Send one link to the club. Members add their own recommendations, then vote on the same link.</p>
+            <label id="nomWindow">Nominations
+              <select name="nomHours"><option value="0">Until I open voting</option><option value="5">5 hours</option><option value="24">24 hours</option><option value="48" selected>48 hours</option><option value="72">72 hours</option><option value="168">1 week</option></select>
+            </label>
+            <label>Automatic runoff if tied
+              <select name="runoffHours"><option value="5">5 hours</option><option value="24" selected>24 hours</option><option value="48">48 hours</option><option value="72">72 hours</option><option value="168">1 week</option></select>
+            </label>
             <fieldset>
               <legend>Voting window (starts when voting opens)</legend>
               <div class="segmented" role="radiogroup" aria-label="Voting window">
