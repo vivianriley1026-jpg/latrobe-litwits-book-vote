@@ -115,6 +115,10 @@ function updateTimer() {
 }
 
 function selectedParticipantId() {
+  if (activePoll.requiresApproval) {
+    const id = nominationCredential()?.participantId;
+    return activePoll.participants.some(person=>person.id===id) ? id : "";
+  }
   return localStorage.getItem(`bookvote:${activePoll.id}:participant`) || "";
 }
 
@@ -171,7 +175,12 @@ function renderVoteArea() {
     ${roundHistory()}
   `;
 
-  voteArea.querySelector("#participantSelect").addEventListener("change", (event) => {
+  if (activePoll.requiresApproval) {
+    const identity = voteArea.querySelector(".select-wrap");
+    identity.textContent = chosenParticipantId ? "Voting as " + participantName(chosenParticipantId) :
+      "Only approved members can vote. Open this link in the browser you used to join.";
+  }
+  voteArea.querySelector("#participantSelect")?.addEventListener("change", (event) => {
     rememberParticipant(event.target.value);
     voteMessage.textContent = "";
     renderVoteArea();
@@ -248,7 +257,7 @@ async function submitVote(bookId) {
     const participantId = selectedParticipantId();
     const { poll } = await api(`/api/polls/${activePoll.id}/vote`, {
       method: "POST",
-      body: JSON.stringify({ roundNumber: activePoll.roundNumber, participantId, bookId, adminKey: adminKey() })
+      body: JSON.stringify({ editKey: nominationCredential()?.editKey, roundNumber: activePoll.roundNumber, participantId, bookId, adminKey: adminKey() })
     });
     localStorage.setItem(`vote:${poll.id}:${poll.roundNumber}:${participantId}`, bookId);
     activePoll = poll;
@@ -344,6 +353,24 @@ function message(text, success = false) {
 function updateOrganizer() {
   const nominating = activePoll.phase === "nominations";
   const button = document.querySelector("#startVoting");
+  let roster = document.querySelector("#reviewRoster");
+  if (roster && !nominating) roster.remove();
+  if (nominating && activePoll.isAdmin && activePoll.requiresApproval) {
+    if (!roster) {
+      roster = document.createElement("div");
+      roster.id = "reviewRoster";
+      button.before(roster);
+    }
+    if (roster.dataset.version !== String(activePoll.rosterRevision)) {
+      roster.dataset.version = activePoll.rosterRevision;
+      roster.innerHTML = '<p class="help">Check each member you recognize. Unchecked entries and their books will be excluded. If anyone edits the list, review it again.</p>' +
+        activePoll.participants.map(p => {
+          const book = activePoll.books.find(b=>b.recommenderId===p.id);
+          return `<label class="check-label"><input type="checkbox" value="${escapeHtml(p.id)}"> <span>${escapeHtml(p.name)} · ${book ? escapeHtml(book.title) : "Vote only"}</span></label>`;
+        }).join("");
+    }
+    button.textContent = "Approve selected members & start voting";
+  }
   button.classList.toggle("hidden", !nominating);
   button.disabled = activePoll.books.length < 2;
   document.querySelector("#startHelp").textContent = nominating
@@ -376,7 +403,7 @@ function renderNominationArea() {
   voteArea.innerHTML = `
     <p class="eyebrow">Everyone gets a pick</p>
     <h2>${person ? "Your recommendation" : "What should we read next?"}</h2>
-    <p class="help">One recommendation per member. No account needed. You can edit your entry in this browser until the organizer starts voting.</p>
+    <p class="help">Join even if you only want to vote. Return on this same device and browser after the organizer approves the roster. Avoid private browsing and keep your site data.</p>
     <form id="nominationForm" class="stack">
       <label>Your name<input id="nomineeName" name="name" required maxlength="60" autocomplete="name" value="${escapeHtml(person?.name || "")}" placeholder="First and last name" /></label>
       <label class="check-label"><input id="voterOnly" type="checkbox" ${voterOnly ? "checked" : ""} /> I’ll join the vote without recommending a book</label>
@@ -426,7 +453,7 @@ function renderNominationArea() {
       rememberParticipant(result.participantId);
       activePoll = result.poll;
       renderPoll();
-      message("Saved — you’re on the list. You can make changes here until voting opens.", true);
+      message("Saved. Use this same browser to vote after the organizer approves you.", true);
     } catch (error) { message(error.message); }
     finally { button.disabled = false; }
   });
@@ -469,10 +496,20 @@ copyShare.addEventListener("click", () => copyLink(shareLink, copyShare, "Copy")
 document.querySelector("#copyOrganizer").addEventListener("click", (event) => copyLink(document.querySelector("#organizerLink"), event.target, "Copy private link"));
 
 async function organizerAction(action, prompt) {
+  const approval = {};
+  if (action === "start" && activePoll.requiresApproval) {
+    const roster = document.querySelector("#reviewRoster");
+    const ids = [...roster.querySelectorAll("input:checked")].map(el=>el.value);
+    if (activePoll.books.filter(b=>ids.includes(b.recommenderId)).length < 2) return message("Select at least two members with books.");
+    approval.approvedIds = ids;
+    approval.rosterRevision = Number(roster.dataset.version);
+    const names = activePoll.participants.filter(p=>ids.includes(p.id)).map(p=>p.name);
+    prompt = "Start voting for these members only? "+names.join(", ")+". Other entries will be excluded.";
+  }
   if (!window.confirm(prompt)) return;
   try {
     const { poll } = await api(`/api/polls/${activePoll.id}/${action}`, {
-      method: "POST", body: JSON.stringify({ roundNumber: activePoll.roundNumber, adminKey: adminKey() })
+      method: "POST", body: JSON.stringify({ ...approval, roundNumber: activePoll.roundNumber, adminKey: adminKey() })
     });
     activePoll = poll;
     renderPoll();
@@ -499,6 +536,11 @@ seedEntries();
 loadPoll();
 
 const collection = document.querySelector("#collectionMode");
-function showWindow() {document.querySelector("#nomWindow").classList.toggle("hidden",collection.value !== "nominations");}
+function showWindow() {
+  document.querySelector("#nomWindow").classList.add("hidden");
+  document.querySelector("#collectionHelp").textContent = collection.value === "nominations" ?
+    "Share one link. Everyone joins in their own browser. Review and approve the roster from your private link to open voting." :
+    "Manual ballots use the honor system. Anyone with the link can vote under a listed name. Choose shared nominations for protected voting.";
+}
 collection.addEventListener("change",showWindow);
 showWindow();
