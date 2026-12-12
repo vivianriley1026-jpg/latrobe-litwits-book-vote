@@ -16,6 +16,7 @@ const contentTypes = {
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
   ".svg": "image/svg+xml"
 };
 
@@ -98,7 +99,8 @@ function publicPoll(poll, adminKey) {
     isAdmin: Boolean(adminKey && adminKey === poll.adminKey),
     participants: poll.participants.map(({ id, name }) => ({ id, name })),
     books: poll.books,
-    votes: poll.votes,
+    nominationEnd: poll.nominationEnd || null,
+    runoffHours: poll.runoffHours || 5,
     results: closed ? { votesByBook, winners } : null,
     voteCount: Object.keys(poll.votes).length
   };
@@ -157,6 +159,9 @@ async function createPoll(req, res) {
     adminKey,
     title,
     createdAt: now.toISOString(),
+    nominationEnd: nominations && [5,24,48,72,168].includes(+body.nomHours) ? new Date(Date.now()+body.nomHours*3600000).toISOString() : null,
+    runoffHours: [5,24,48,72,168].includes(+body.runoffHours) ? +body.runoffHours : 5,
+    automaticRunoff: body.automaticRunoff === true,
     phase: nominations ? "nominations" : "voting",
     durationHours,
     votingStartedAt: nominations ? null : now.toISOString(),
@@ -180,7 +185,11 @@ async function createPoll(req, res) {
 
 async function getPoll(id, req, res) {
   const store = await readStore();
-  const poll = store.polls[id];
+  const poll = Object.hasOwn(store.polls,id) ? store.polls[id] : null;
+  if (poll && advance(poll)) await writeStore(store);
+  if (poll && req.body?.roundNumber && req.body.roundNumber !== (poll.roundNumber || 1)) {
+    return json(res,409,{error:"The round changed. Refresh to see the current ballot."});
+  }
   if (!poll) {
     json(res, 404, { error: "Ballot not found." });
     return;
@@ -195,7 +204,11 @@ async function vote(id, req, res) {
   const participantId = cleanText(body.participantId, 80);
   const bookId = cleanText(body.bookId, 80);
   const store = await readStore();
-  const poll = store.polls[id];
+  const poll = Object.hasOwn(store.polls,id) ? store.polls[id] : null;
+  if (poll && advance(poll)) await writeStore(store);
+  if (poll && req.body?.roundNumber && req.body.roundNumber !== (poll.roundNumber || 1)) {
+    return json(res,409,{error:"The round changed. Refresh to see the current ballot."});
+  }
 
   if (!poll) {
     json(res, 404, { error: "Ballot not found." });
@@ -239,7 +252,11 @@ async function closePoll(id, req, res) {
   const body = req.body;
   const adminKey = cleanText(body.adminKey, 80);
   const store = await readStore();
-  const poll = store.polls[id];
+  const poll = Object.hasOwn(store.polls,id) ? store.polls[id] : null;
+  if (poll && advance(poll)) await writeStore(store);
+  if (poll && req.body?.roundNumber && req.body.roundNumber !== (poll.roundNumber || 1)) {
+    return json(res,409,{error:"The round changed. Refresh to see the current ballot."});
+  }
 
   if (!poll) {
     json(res, 404, { error: "Ballot not found." });
@@ -257,6 +274,7 @@ async function closePoll(id, req, res) {
   }
 
   if (!poll.closedAt) poll.closedAt = new Date().toISOString();
+  advance(poll);
   await writeStore(store);
   json(res, 200, { poll: publicPoll(poll, adminKey) });
 }
@@ -264,7 +282,11 @@ async function closePoll(id, req, res) {
 async function nominate(id, req, res) {
   const body = req.body;
   const store = await readStore();
-  const poll = store.polls[id];
+  const poll = Object.hasOwn(store.polls,id) ? store.polls[id] : null;
+  if (poll && advance(poll)) await writeStore(store);
+  if (poll && req.body?.roundNumber && req.body.roundNumber !== (poll.roundNumber || 1)) {
+    return json(res,409,{error:"The round changed. Refresh to see the current ballot."});
+  }
   if (!poll) return json(res, 404, { error: "Ballot not found." });
   if (poll.phase !== "nominations" || poll.closedAt) {
     return json(res, 403, { error: "Nominations have closed. The ballot is now locked." });
@@ -286,6 +308,9 @@ async function nominate(id, req, res) {
     person = { id: randomUUID(), name, editKey: randomBytes(24).toString("base64url") };
     poll.participants.push(person);
   } else person.name = name;
+  if (title && poll.books.some(b => b.recommenderId !== person.id && b.title.toLowerCase() === title.toLowerCase())) {
+    return json(res,409,{error:"That book is already nominated."});
+  }
   const existing = poll.books.find(b => b.recommenderId === person.id);
   poll.books = poll.books.filter(b => b.recommenderId !== person.id);
   if (title) poll.books.push({ id: existing?.id || randomUUID(), title, author, recommenderId: person.id });
@@ -295,7 +320,11 @@ async function nominate(id, req, res) {
 
 async function startVoting(id, req, res) {
   const store = await readStore();
-  const poll = store.polls[id];
+  const poll = Object.hasOwn(store.polls,id) ? store.polls[id] : null;
+  if (poll && advance(poll)) await writeStore(store);
+  if (poll && req.body?.roundNumber && req.body.roundNumber !== (poll.roundNumber || 1)) {
+    return json(res,409,{error:"The round changed. Refresh to see the current ballot."});
+  }
   if (!poll) return json(res, 404, { error: "Ballot not found." });
   if (req.body.adminKey !== poll.adminKey) return json(res, 403, { error: "Organizer link required." });
   if (poll.phase !== "nominations" || poll.closedAt) return json(res, 409, { error: "Voting has already started." });
@@ -310,45 +339,79 @@ async function startVoting(id, req, res) {
   json(res, 200, { poll: publicPoll(poll, req.body.adminKey) });
 }
 
-async function startRunoff(id, req, res) {
-  const store = await readStore();
-  const poll = store.polls[id];
-  if (!poll) return json(res, 404, { error: "Ballot not found." });
-  if (req.body.adminKey !== poll.adminKey) return json(res, 403, { error: "Organizer link required." });
-  const result = publicPoll(poll);
-  if (!result.closed || result.results.winners.length < 2 || (poll.roundNumber || 1) !== 1) {
-    return json(res, 409, { error: "A runoff is available only after the first vote closes with a tie." });
-  }
+function runoff(poll,result,at) {
   // Keep the original books, counts and individual votes. The member URL and roster stay the same.
-  poll.roundHistory = [{
-    roundNumber: 1, books: structuredClone(poll.books), participants: structuredClone(result.participants),
+  (poll.roundHistory ||= []).push({
+    roundNumber: result.roundNumber, books: structuredClone(poll.books), participants: structuredClone(result.participants),
     votes: structuredClone(poll.votes), results: result.results, voteCount: result.voteCount,
     votingStartedAt: poll.votingStartedAt || poll.createdAt, closesAt: poll.closesAt,
     closedAt: poll.closedAt || poll.closesAt
-  }];
+  });
   const finalists = new Set(result.results.winners);
   poll.books = poll.books.filter(book => finalists.has(book.id));
   poll.votes = {};
-  poll.roundNumber = 2;
+  poll.roundNumber = result.roundNumber + 1;
   poll.allowSelfVote = true;
-  poll.durationHours = 5;
+  poll.durationHours = poll.runoffHours || 5;
   poll.phase = "voting";
   poll.closedAt = null;
-  poll.votingStartedAt = new Date().toISOString();
-  poll.closesAt = new Date(Date.parse(poll.votingStartedAt) + 5 * 3600000).toISOString();
+  poll.votingStartedAt = new Date(at).toISOString();
+  poll.closesAt = new Date(Date.parse(poll.votingStartedAt) + poll.durationHours * 3600000).toISOString();
+}
+
+// Materialize timed transitions on access under the same write queue as votes.
+function advance(poll) {
+  if (poll.phase === "nominations" && poll.nominationEnd && Date.parse(poll.nominationEnd) <= Date.now()) {
+    const start = Date.parse(poll.nominationEnd);
+    poll.nominationEnd = null;
+    if (poll.books.length >= 2) {
+      poll.phase = "voting";
+      poll.votingStartedAt = new Date(start).toISOString();
+      poll.closesAt = new Date(start + poll.durationHours * 3600000).toISOString();
+    }
+    return true;
+  }
+  if (poll.automaticRunoff && (poll.roundNumber || 1) === 1 && poll.phase === "voting") {
+    const result = publicPoll(poll);
+    if (result.closed && result.results.winners.length > 1) {
+      runoff(poll,result,Date.parse(poll.closedAt || poll.closesAt));
+      return true;
+    }
+  }
+  return false;
+}
+
+async function startRunoff(id, req, res) {
+  const store = await readStore();
+  const poll = Object.hasOwn(store.polls,id) ? store.polls[id] : null;
+  if (poll && advance(poll)) await writeStore(store);
+  if (poll && req.body?.roundNumber && req.body.roundNumber !== (poll.roundNumber || 1)) {
+    return json(res,409,{error:"The round changed. Refresh to see the current ballot."});
+  }
+  if (!poll) return json(res, 404, { error: "Ballot not found." });
+  if (req.body.adminKey !== poll.adminKey) return json(res, 403, { error: "Organizer link required." });
+  const result = publicPoll(poll);
+  if (!result.closed || result.results.winners.length < 2 || poll.randomDraw || (result.roundNumber > 1 && req.body.roundNumber !== result.roundNumber)) {
+    return json(res, 409, { error: "A runoff is available only after the first vote closes with a tie." });
+  }
+  runoff(poll,result,Date.now());
   await writeStore(store);
   json(res, 200, { poll: publicPoll(poll, req.body.adminKey) });
 }
 
 async function drawWinner(id, req, res) {
   const store = await readStore();
-  const poll = store.polls[id];
+  const poll = Object.hasOwn(store.polls,id) ? store.polls[id] : null;
+  if (poll && advance(poll)) await writeStore(store);
+  if (poll && req.body?.roundNumber && req.body.roundNumber !== (poll.roundNumber || 1)) {
+    return json(res,409,{error:"The round changed. Refresh to see the current ballot."});
+  }
   if (!poll) return json(res, 404, { error: "Ballot not found." });
   if (req.body.adminKey !== poll.adminKey) return json(res, 403, { error: "Organizer link required." });
   // Retried requests return the saved outcome rather than drawing a second time.
   if (poll.randomDraw) return json(res, 200, { poll: publicPoll(poll, req.body.adminKey) });
   const result = publicPoll(poll);
-  if (!result.closed || poll.roundNumber !== 2 || result.results.winners.length < 2) {
+  if (!result.closed || !(poll.roundNumber >= 2) || result.results.winners.length < 2) {
     return json(res, 409, { error: "A random draw is available only if the completed runoff is still tied." });
   }
   const candidates = result.results.winners;
@@ -407,7 +470,7 @@ const server = createServer(async (req, res) => {
         return await mutate(() => handlers[actionMatch[2]](actionMatch[1], req, res));
       }
     }
-    if (req.method === "GET" && pollMatch) return await getPoll(pollMatch[1], req, res);
+    if (req.method === "GET" && pollMatch) return await mutate(() => getPoll(pollMatch[1], req, res));
     if (req.method === "GET") return await serveStatic(req, res);
     json(res, 405, { error: "Method not allowed." });
   } catch (error) {

@@ -96,7 +96,7 @@ function updateTimer() {
   if (!activePoll) return;
 
   if (activePoll.phase === "nominations") {
-    timer.textContent = "Nominations open";
+    timer.textContent = activePoll.nominationEnd ? "Nominations · " + formatRemaining(Date.parse(activePoll.nominationEnd)-Date.now()) : "Nominations open";
     progressBar.style.width = "0%";
     return;
   }
@@ -125,7 +125,7 @@ function rememberParticipant(id) {
 function renderVoteArea() {
   if (activePoll.phase === "nominations") return renderNominationArea();
   const chosenParticipantId = selectedParticipantId();
-  const chosenVote = activePoll.votes[chosenParticipantId]?.bookId;
+  const chosenVote = localStorage.getItem(`vote:${activePoll.id}:${activePoll.roundNumber}:${chosenParticipantId}`);
 
   if (activePoll.closed) {
     renderResults();
@@ -139,7 +139,7 @@ function renderVoteArea() {
   voteArea.innerHTML = `
     <div class="vote-header">
       <div>
-        <p class="eyebrow">${activePoll.roundNumber === 2 ? "Tiebreaker · Round 2" : "Cast your vote"}</p>
+        <p class="eyebrow">${activePoll.roundNumber >= 2 ? `Tiebreaker · Round ${activePoll.roundNumber}` : "Cast your vote"}</p>
         <h2>${activePoll.voteCount} of ${activePoll.participants.length} voted</h2>
       </div>
       <label class="select-wrap">
@@ -214,7 +214,7 @@ function renderResults() {
     </div>
     ${roundHistory()}
   `;
-  document.querySelector("#startRunoff")?.addEventListener("click", () => organizerAction("runoff", "Start a 5-hour runoff with only the tied books? Everyone can vote again, including for their own finalist. The same member link will work."));
+  document.querySelector("#startRunoff, #repeatVote")?.addEventListener("click", () => organizerAction("runoff", "Start a runoff with only the tied books? Everyone can vote again, including for their own finalist. The same member link will work."));
   document.querySelector("#drawWinner")?.addEventListener("click", () => organizerAction("draw", "Randomly select one of the tied runoff winners? Each has an equal chance. The result will be recorded and cannot be redrawn."));
 }
 
@@ -227,19 +227,19 @@ function tieStatus() {
   }
   if (!tied.length) return '<p class="help runoff-note">No votes were cast, so there is no winner or tiebreaker.</p>';
   if (tied.length === 1) return "";
-  const runoff = activePoll.roundNumber === 2;
+  const runoff = activePoll.roundNumber >= 2;
   const explanation = runoff
-    ? "The runoff is still tied. The organizer can make one recorded, equal-chance random draw among these tied books."
+    ? "The organizer can run another vote or draw one winner at random."
     : "The organizer can open a 5-hour runoff with just these tied books. Everyone gets a fresh vote on the same link.";
   const button = activePoll.isAdmin
-    ? `<button class="primary" id="${runoff ? "drawWinner" : "startRunoff"}" type="button">${runoff ? "Draw a winner" : "Start tiebreaker · 5 hours"}</button>` : "";
+    ? `${runoff ? '<button class="secondary" id="repeatVote" type="button">Vote again</button>' : ''}<button class="primary" id="${runoff ? "drawWinner" : "startRunoff"}" type="button">${runoff ? "Draw a winner" : "Start tiebreaker · 5 hours"}</button>` : "";
   return `<div class="result-notice"><h2>${tied.length}-way tie</h2><p class="help">${explanation}</p>${button}</div>`;
 }
 
 function roundHistory() {
   const history = activePoll.roundHistory || [];
   if (!history.length) return "";
-  return `<details class="round-history"><summary>First-round results · ${history[0].voteCount} votes</summary><div class="results-list">${history[0].books.map(book => `<article class="book-card"><div><p class="book-title">${escapeHtml(book.title)}</p><p class="book-meta">${escapeHtml(book.author)}</p></div><div class="result-count">${history[0].results.votesByBook[book.id] || 0}</div></article>`).join("")}</div></details>`;
+  return history.map((item,index) => `<details class="round-history"><summary>${index ? "Round "+(index+1)+" results" : "First-round results"} · ${item.voteCount} votes</summary><div class="results-list">${item.books.map(book => `<article class="book-card"><div><p class="book-title">${escapeHtml(book.title)}</p><p class="book-meta">${escapeHtml(book.author)}</p></div><div class="result-count">${item.results.votesByBook[book.id] || 0}</div></article>`).join("")}</div></details>`).join("");
 }
 
 async function submitVote(bookId) {
@@ -248,8 +248,9 @@ async function submitVote(bookId) {
     const participantId = selectedParticipantId();
     const { poll } = await api(`/api/polls/${activePoll.id}/vote`, {
       method: "POST",
-      body: JSON.stringify({ participantId, bookId, adminKey: adminKey() })
+      body: JSON.stringify({ roundNumber: activePoll.roundNumber, participantId, bookId, adminKey: adminKey() })
     });
+    localStorage.setItem(`vote:${poll.id}:${poll.roundNumber}:${participantId}`, bookId);
     activePoll = poll;
     renderPoll();
     voteMessage.style.color = "#167a61";
@@ -265,7 +266,7 @@ function renderPoll() {
   pollView.classList.remove("hidden");
   const nominating = activePoll.phase === "nominations";
   setStatus(nominating ? "Nominations" : activePoll.closed ? "Closed" : "Voting");
-  pollState.textContent = nominating ? "Collecting the next shortlist" : activePoll.closed ? "Final results" : activePoll.roundNumber === 2 ? "Tiebreaker · Round 2" : "Open ballot";
+  pollState.textContent = nominating ? "Collecting the next shortlist" : activePoll.closed ? "Final results" : activePoll.roundNumber >= 2 ? `Tiebreaker · Round ${activePoll.roundNumber}` : "Open ballot";
   pollName.textContent = activePoll.title;
   shareLink.value = absoluteUrl(`/poll/${activePoll.id}`);
   closeNow.classList.toggle("hidden", !activePoll.isAdmin || activePoll.closed || nominating);
@@ -315,6 +316,9 @@ createForm.addEventListener("submit", async (event) => {
   try {
     const payload = {
       title: document.querySelector("#pollTitle").value,
+      nomHours: Number(new FormData(createForm).get("nomHours")),
+      automaticRunoff: true,
+      runoffHours: Number(new FormData(createForm).get("runoffHours")),
       hours: Number(new FormData(createForm).get("hours")),
       mode: document.querySelector("#collectionMode").value,
       entries: collectEntries()
@@ -343,7 +347,7 @@ function updateOrganizer() {
   button.classList.toggle("hidden", !nominating);
   button.disabled = activePoll.books.length < 2;
   document.querySelector("#startHelp").textContent = nominating
-    ? `Wait for everyone to join, including members who only want to vote. At least two books are required. The ${activePoll.durationHours}-hour voting window starts when you open voting.` : "";
+    ? `Wait for everyone to join, including members who only want to vote. At least two books are required. Voting lasts ${activePoll.durationHours} hours. ${activePoll.nominationEnd ? "It opens automatically with at least two books. Otherwise nominations stay open." : "Open voting when ready."}` : "";
 }
 
 function nominationCredential() {
@@ -468,12 +472,12 @@ async function organizerAction(action, prompt) {
   if (!window.confirm(prompt)) return;
   try {
     const { poll } = await api(`/api/polls/${activePoll.id}/${action}`, {
-      method: "POST", body: JSON.stringify({ adminKey: adminKey() })
+      method: "POST", body: JSON.stringify({ roundNumber: activePoll.roundNumber, adminKey: adminKey() })
     });
     activePoll = poll;
     renderPoll();
-    const notices = { start: "Voting is open. Share the same member link with the club.", close: "Voting is closed. Results are ready.", runoff: "The 5-hour runoff is open. Share the same member link again.", draw: "The random-draw winner is recorded. No votes were changed." };
-    message(notices[action], true);
+    const notices = { start: "Voting is open. Share the same member link with the club.", close: "Voting is closed. Results are ready.", runoff: "The runoff is open. Share the same member link again.", draw: "The random-draw winner is recorded. No votes were changed." };
+    message(action === "close" && !poll.closed ? "Tie! The runoff is open on the same link." : notices[action], true);
   } catch (error) { message(error.message); }
 }
 document.querySelector("#startVoting").addEventListener("click", () => organizerAction("start", `Everyone ready? This locks the member list and recommendations, and starts ${activePoll.durationHours} hours of voting.`));
@@ -484,7 +488,7 @@ document.querySelector("#collectionMode").addEventListener("change", (event) => 
   document.querySelector("#manualEntries").classList.toggle("hidden", !manual);
   document.querySelector("#collectionHelp").textContent = manual
     ? "Add every voter. Leave the book blank for anyone who wants to vote without a recommendation. Voting starts as soon as you create the link."
-    : "Send one link to the club. Members add their own recommendations, then you open voting when everyone is ready.";
+    : "Send one link to the club. Members add their own recommendations, then vote on the same link.";
 });
 window.addEventListener("popstate", () => {
   clearInterval(timerHandle);
@@ -493,3 +497,8 @@ window.addEventListener("popstate", () => {
 });
 seedEntries();
 loadPoll();
+
+const collection = document.querySelector("#collectionMode");
+function showWindow() {document.querySelector("#nomWindow").classList.toggle("hidden",collection.value !== "nominations");}
+collection.addEventListener("change",showWindow);
+showWindow();

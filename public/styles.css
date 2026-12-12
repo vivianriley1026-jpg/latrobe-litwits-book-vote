@@ -484,3 +484,13 @@ button:focus-visible, select:focus-visible, summary:focus-visible { outline: 3px
 .runoff-note { margin-bottom: 18px; }
 .round-history { margin-top: 24px; border-top: 1px solid var(--line); padding-top: 18px; }
 .round-history summary { cursor: pointer; font-weight: 700; margin-bottom: 16px; }
+
+:root{--ink:#0b3338;--paper:#f8f3e6;--green:#10494c;--green-strong:#073337;--coral:#ad381b;--line:#cec3ac;--shadow:none}
+body{background:var(--paper)}
+.topbar{margin-bottom:5px;padding-bottom:14px;border-bottom:4px double}
+.brand{font:bold clamp(29px,5vw,58px)/1 Georgia,serif;letter-spacing:-.05em;color:var(--ink)}
+.atlas{display:block;width:100%;margin-bottom:24px;border-bottom:2px solid}
+.panel{background:#fffdf7;border:1px solid var(--line)}
+h1,h2,.book-title{font-family:Georgia,serif}
+.eyebrow{color:var(--coral)}
+@media(max-width:540px){.topbar{gap:6px}.brand{font-size:26px}.status-pill{font-size:11px;padding:5px}.atlas{margin-bottom:15px}}
