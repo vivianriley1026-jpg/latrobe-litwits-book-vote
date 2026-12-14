@@ -96,7 +96,7 @@ function updateTimer() {
   if (!activePoll) return;
 
   if (activePoll.phase === "nominations") {
-    timer.textContent = activePoll.nominationEnd ? "Nominations · " + formatRemaining(Date.parse(activePoll.nominationEnd)-Date.now()) : "Nominations open";
+    timer.textContent = activePoll.nominationEnd ? "Nominations close " + localTime(activePoll.nominationEnd) : "Nominations open";
     progressBar.style.width = "0%";
     return;
   }
@@ -350,18 +350,56 @@ function message(text, success = false) {
   voteMessage.textContent = text;
 }
 
+function localTime(value) {
+  return new Date(value).toLocaleString("en-US", {month:"short", day:"numeric", hour:"numeric", minute:"2-digit",timeZoneName:"short"});
+}
+
+function schedulePanel(button,roster) {
+  const saved = activePoll.schedule;
+  const key = JSON.stringify([activePoll.id,saved || null]);
+  let panel = document.querySelector("#schedulePanel");
+  if (panel?.dataset.key === key) return;
+  panel?.remove();
+  panel = document.createElement("section");
+  panel.dataset.key = key;
+  panel.id = "schedulePanel";
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const hours = saved?.hours || activePoll.durationHours;
+  const when = saved ? new Date(saved.startAt) : new Date();
+  if (!saved) when.setHours(19,30,0,0);
+  const local = new Date(when.getTime()-when.getTimezoneOffset()*60000).toISOString().slice(0,16).replace("T"," ");
+  panel.innerHTML = `
+    <p class="eyebrow">Schedule voting</p>
+    <label>Start in ${escapeHtml(zone)}<input id="startDate" type="text" placeholder="YYYY-MM-DD HH:MM" value="${local}" /></label>
+    <label>Voting period<select id="voteHours">${[5,24,48,72,168].map(n=>`<option value="${n}" ${n===hours?"selected":""}>${n} hours</option>`).join("")}</select></label>
+    <label class="check-label"><input type="checkbox" id="includeFuture" ${saved?.includeFuture?"checked":""}/>Also approve everyone who joins after I save, without individual review</label>
+    <button id="saveSchedule" class="primary" type="button">${saved?"Update schedule":"Save schedule"}</button>
+    ${saved?'<button class="secondary" id="cancelSchedule" type="button">Cancel schedule</button>':""}
+    <p id="scheduleNote" class="help"></p>`;
+  button.before(panel);
+  panel.querySelector("#saveSchedule").onclick = () => organizerAction("schedule");
+  if (saved) {
+    panel.querySelector("#cancelSchedule").onclick = () => organizerAction("cancelSchedule","Cancel the timed start and keep nominations open?");
+    panel.querySelector("#scheduleNote").textContent = "Saved. Voting runs from "+localTime(saved.startAt)+" to "+localTime(Date.parse(saved.startAt)+saved.hours*3600000)+".";
+  }
+}
+
 function updateOrganizer() {
   const nominating = activePoll.phase === "nominations";
   const button = document.querySelector("#startVoting");
   let roster = document.querySelector("#reviewRoster");
-  if (roster && !nominating) roster.remove();
+  if (roster && !nominating) {
+    roster.remove();
+    document.querySelector("#schedulePanel")?.remove();
+  }
   if (nominating && activePoll.isAdmin && activePoll.requiresApproval) {
     if (!roster) {
       roster = document.createElement("div");
       roster.id = "reviewRoster";
       button.before(roster);
     }
-    if (roster.dataset.version !== String(activePoll.rosterRevision)) {
+    if (roster.dataset.version !== String(activePoll.rosterRevision) || roster.dataset.saved !== JSON.stringify(activePoll.schedule || null)) {
+      roster.dataset.saved = JSON.stringify(activePoll.schedule || null);
       roster.dataset.version = activePoll.rosterRevision;
       roster.innerHTML = '<p class="help">Check each member you recognize. Unchecked entries and their books will be excluded. If anyone edits the list, review it again.</p>' +
         activePoll.participants.map(p => {
@@ -369,12 +407,20 @@ function updateOrganizer() {
           return `<label class="check-label"><input type="checkbox" value="${escapeHtml(p.id)}"> <span>${escapeHtml(p.name)} · ${book ? escapeHtml(book.title) : "Vote only"}</span></label>`;
         }).join("");
     }
-    button.textContent = "Approve selected members & start voting";
+    const saved = activePoll.schedule;
+    if (saved && roster.dataset.loaded !== roster.dataset.version + roster.dataset.saved) {
+      for (const box of roster.querySelectorAll("input")) {
+        box.checked = saved.approvedIds.includes(box.value) || (saved.includeFuture && !saved.reviewedIds.includes(box.value));
+      }
+      roster.dataset.loaded = roster.dataset.version + roster.dataset.saved;
+    }
+    schedulePanel(button,roster);
+    button.textContent = "Approve selected members & start now";
   }
-  button.classList.toggle("hidden", !nominating);
+  button.classList.toggle("hidden", !nominating || Boolean(activePoll.schedule));
   button.disabled = activePoll.books.length < 2;
   document.querySelector("#startHelp").textContent = nominating
-    ? `Wait for everyone to join, including members who only want to vote. At least two books are required. Voting lasts ${activePoll.durationHours} hours. ${activePoll.nominationEnd ? "It opens automatically with at least two books. Otherwise nominations stay open." : "Open voting when ready."}` : "";
+    ? `Wait for everyone to join, including members who only want to vote. At least two books are required. Voting lasts ${activePoll.durationHours} hours. ${activePoll.nominationEnd ? "Voting opens at the saved time. Save any changes to your approvals." : "Approve names and schedule voting or start now."}` : "";
 }
 
 function nominationCredential() {
@@ -472,9 +518,10 @@ async function refreshPoll() {
     activePoll = poll;
     if (changedPhase) {
       renderPoll();
-      message(poll.closed ? "Voting has closed. Results are below." : "Voting is now open. Choose your name and cast your vote.", true);
+      message(poll.closed ? "Voting has closed. Results are below." : "Voting is now open. Use the browser you joined with.", true);
     } else if (poll.phase === "nominations") {
       // Do not replace the form or erase an in-progress recommendation.
+      updateTimer();
       renderNominationList();
       updateOrganizer();
     }
@@ -497,7 +544,7 @@ document.querySelector("#copyOrganizer").addEventListener("click", (event) => co
 
 async function organizerAction(action, prompt) {
   const approval = {};
-  if (action === "start" && activePoll.requiresApproval) {
+  if (["start","schedule"].includes(action) && activePoll.requiresApproval) {
     const roster = document.querySelector("#reviewRoster");
     const ids = [...roster.querySelectorAll("input:checked")].map(el=>el.value);
     if (activePoll.books.filter(b=>ids.includes(b.recommenderId)).length < 2) return message("Select at least two members with books.");
@@ -506,14 +553,24 @@ async function organizerAction(action, prompt) {
     const names = activePoll.participants.filter(p=>ids.includes(p.id)).map(p=>p.name);
     prompt = "Start voting for these members only? "+names.join(", ")+". Other entries will be excluded.";
   }
+  if (action === "schedule") {
+    const raw = document.querySelector("#startDate").value.trim();
+    const at = Date.parse(raw.replace(" ","T"));
+    if (!/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(raw) || !Number.isFinite(at) || at <= Date.now()) return message("Use YYYY-MM-DD HH:MM with a future local time.");
+    approval.startAt = new Date(at).toISOString();
+    approval.hours = Number(document.querySelector("#voteHours").value);
+    approval.includeFuture = document.querySelector("#includeFuture").checked;
+    prompt = "Close nominations and start voting at "+localTime(at)+"? Voting ends "+localTime(at+approval.hours*3600000)+". "+approval.approvedIds.length+" selected members"+(approval.includeFuture?" and all future arrivals.":" only.");
+  }
+  if (action === "cancelSchedule") approval.cancelSchedule = true;
   if (!window.confirm(prompt)) return;
   try {
-    const { poll } = await api(`/api/polls/${activePoll.id}/${action}`, {
+    const { poll } = await api(`/api/polls/${activePoll.id}/${["schedule","cancelSchedule"].includes(action)?"start":action}`, {
       method: "POST", body: JSON.stringify({ ...approval, roundNumber: activePoll.roundNumber, adminKey: adminKey() })
     });
     activePoll = poll;
     renderPoll();
-    const notices = { start: "Voting is open. Share the same member link with the club.", close: "Voting is closed. Results are ready.", runoff: "The runoff is open. Share the same member link again.", draw: "The random-draw winner is recorded. No votes were changed." };
+    const notices = { schedule:"Schedule saved.", cancelSchedule:"Schedule canceled.", start: "Voting is open. Share the same member link with the club.", close: "Voting is closed. Results are ready.", runoff: "The runoff is open. Share the same member link again.", draw: "The random-draw winner is recorded. No votes were changed." };
     message(action === "close" && !poll.closed ? "Tie! The runoff is open on the same link." : notices[action], true);
   } catch (error) { message(error.message); }
 }
