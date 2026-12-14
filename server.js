@@ -106,7 +106,8 @@ function publicPoll(poll, adminKey) {
     isAdmin: Boolean(adminKey && adminKey === poll.adminKey),
     participants: poll.participants.map(({ id, name }) => ({ id, name })),
     books: poll.books,
-    nominationEnd: poll.nominationEnd || null,
+    nominationEnd: poll.schedule?.startAt || null,
+    schedule: adminKey && adminKey === poll.adminKey ? (poll.schedule || null) : undefined,
     runoffHours: poll.runoffHours || 5,
     results: closed ? { votesByBook, winners } : null,
     voteCount: Object.keys(poll.votes).length
@@ -315,6 +316,9 @@ async function nominate(id, req, res) {
   if (poll.participants.some(p => p.id !== person?.id && p.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
     return json(res, 409, { error: "That name is already on the list. To edit, use the browser you submitted from. If you share a name, add your last name." });
   }
+  if (person && poll.schedule && name !== person.name) {
+    return json(res,409,{error:"Names are fixed after the organizer schedules voting."});
+  }
   if (!person) {
     if (poll.participants.length >= 100) return json(res,429,{error:"Roster full. Contact the organizer."});
     person = { id: randomUUID(), name, editKey: randomBytes(24).toString("base64url") };
@@ -327,6 +331,9 @@ async function nominate(id, req, res) {
   const existing = poll.books.find(b => b.recommenderId === person.id);
   poll.books = poll.books.filter(b => b.recommenderId !== person.id);
   if (title) poll.books.push({ id: existing?.id || randomUUID(), title, author, recommenderId: person.id });
+  if (poll.schedule && poll.books.filter(b=>poll.schedule.approvedIds.includes(b.recommenderId)).length < 2) {
+    return json(res,409,{error:"The scheduled ballot needs at least two approved books. Contact the organizer."});
+  }
   await writeStore(store);
   json(res, 200, { poll: publicPoll(poll, body.adminKey), participantId: person.id, editKey: person.editKey });
 }
@@ -341,6 +348,11 @@ async function startVoting(id, req, res) {
   if (!poll) return json(res, 404, { error: "Ballot not found." });
   if (req.body.adminKey !== poll.adminKey) return json(res, 403, { error: "Organizer link required." });
   if (poll.phase !== "nominations" || poll.closedAt) return json(res, 409, { error: "Voting has already started." });
+  if (req.body.cancelSchedule === true) {
+    delete poll.schedule;
+    await writeStore(store);
+    return json(res,200,{poll:publicPoll(poll,req.body.adminKey)});
+  }
   const {approvedIds,rosterRevision} = req.body;
   if (!Array.isArray(approvedIds) || rosterRevision !== (poll.rosterRevision || 0)) {
     return json(res,409,{error:"Refresh and approve the current roster before starting."});
@@ -348,19 +360,37 @@ async function startVoting(id, req, res) {
   const allowed = new Set(approvedIds);
   const approved = poll.participants.filter(p => allowed.has(p.id) && p.editKey);
   if (approved.length !== approvedIds.length) return json(res,400,{error:"Review the selected names."});
+  if (approved.length < 2 || poll.books.filter(b => allowed.has(b.recommenderId)).length < 2) {
+    return json(res,400,{error:"Approve at least two members with books."});
+  }
+  if (req.body.startAt !== undefined) {
+    const at = Date.parse(req.body.startAt);
+    if (!Number.isFinite(at) || at <= Date.now() || at > Date.now()+366*86400000 ||
+        ![5,24,48,72,168].includes(req.body.hours)) {
+      return json(res,400,{error:"Choose a future start time and voting length."});
+    }
+    poll.schedule = {
+      startAt:new Date(at).toISOString(), hours:req.body.hours,
+      approvedIds, includeFuture:req.body.includeFuture === true,
+      reviewedIds:poll.participants.map(p=>p.id)
+    };
+  } else {
+    openVoting(poll,allowed,Date.now(),poll.durationHours);
+  }
+  await writeStore(store);
+  json(res,200,{poll:publicPoll(poll,req.body.adminKey)});
+}
+
+function openVoting(poll,allowed,at,hours) {
   poll.requiresApproval = true;
   poll.nominationEnd = null;
-  poll.participants = approved;
-  poll.books = poll.books.filter(b => allowed.has(b.recommenderId));
-  if (poll.participants.length < 2 || poll.books.length < 2) {
-    return json(res, 400, { error: "At least two members and two book recommendations are needed before voting starts." });
-  }
-  const now = new Date();
+  delete poll.schedule;
+  poll.participants = poll.participants.filter(p=>allowed.has(p.id) && p.editKey);
+  poll.books = poll.books.filter(b=>allowed.has(b.recommenderId));
   poll.phase = "voting";
-  poll.votingStartedAt = now.toISOString();
-  poll.closesAt = new Date(now.getTime() + poll.durationHours * 3600000).toISOString();
-  await writeStore(store);
-  json(res, 200, { poll: publicPoll(poll, req.body.adminKey) });
+  poll.durationHours = hours;
+  poll.votingStartedAt = new Date(at).toISOString();
+  poll.closesAt = new Date(at + hours*3600000).toISOString();
 }
 
 function runoff(poll,result,at) {
@@ -386,7 +416,18 @@ function runoff(poll,result,at) {
 // Materialize timed transitions on access under the same write queue as votes.
 function advance(poll) {
   // Shared ballots can only leave nominations via explicit organizer approval.
-  if (poll.phase === "nominations") return false;
+  if (poll.phase === "nominations") {
+    const schedule = poll.schedule;
+    if (!schedule || Date.now() < Date.parse(schedule.startAt)) return false;
+    const allowed = new Set(schedule.approvedIds);
+    if (schedule.includeFuture) {
+      for (const person of poll.participants) {
+        if (!schedule.reviewedIds.includes(person.id)) allowed.add(person.id);
+      }
+    }
+    openVoting(poll,allowed,Date.parse(schedule.startAt),schedule.hours);
+    return true;
+  }
   if (poll.automaticRunoff && (poll.roundNumber || 1) === 1 && poll.phase === "voting") {
     const result = publicPoll(poll);
     if (result.closed && result.results.winners.length > 1) {
